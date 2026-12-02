@@ -4,13 +4,18 @@ from ftplib import FTP, error_perm as FTPError
 import boto3
 import yadisk
 import paramiko
+import os
+import shutil
+import tempfile
 from botocore.exceptions import ClientError
 from django.contrib import admin, messages
 from django.contrib.auth.admin import GroupAdmin as BaseGroupAdmin
 from django.contrib.auth.admin import UserAdmin as BaseUserAdmin
 from django.contrib.auth.models import Group, User
-from django.http import HttpRequest
+from django.http import HttpRequest, FileResponse
 from django.utils.translation import gettext as _
+from manager.services.storage_factory import get_storage_service
+from manager.choices import DumpOperationStatusChoices
 from manager.models import (DumpTask, DumpTaskOperation, FileStorage,
                             RecoverBackupOperation, UserDatabase)
 from manager.services.databases import DB_INTERFACE
@@ -221,8 +226,8 @@ class DumpTaskOperationAdmin(ModelAdmin):
     list_filter_submit = False
     list_fullwidth = False
     list_display = ["id", "created_dt", "task__database", "status"]
-    ordering = ["-created_dt"] 
-    actions = ["reexecute_dump", "restore_dump"]
+    ordering = ["-created_dt"]
+    actions = ["reexecute_dump", "restore_dump", "download_dump"]
 
     @action(description=_("ReExecute dump"))
     def reexecute_dump(self, request: HttpRequest, queryset):
@@ -240,6 +245,40 @@ class DumpTaskOperationAdmin(ModelAdmin):
                 ["python", "manage.py", "restore_dump", str(new_restore_operation.id)])
             messages.success(request, _(
                 f"Operation of restore dump created {new_restore_operation.id}"))
+
+    @action(description=_("Download dump"))
+    def download_dump(self, request: HttpRequest, queryset):
+        if queryset.count() != 1:
+            messages.error(request, _("Select exactly one operation."))
+            return
+
+        operation = queryset.first()
+        if operation.status != DumpOperationStatusChoices.SUCCESS or not operation.dump_path:
+            messages.error(request, _("Dump is not available for this operation."))
+            return
+
+        storage_service = get_storage_service(operation.task.file_storage)
+        filepath, error = storage_service.download_dump(operation.dump_path)
+        if error:
+            messages.error(request, f"{operation.id}: {error}")
+            return
+
+        tmp = tempfile.TemporaryFile()
+        try:
+            with open(filepath, "rb") as src:
+                shutil.copyfileobj(src, tmp)
+        finally:
+            try:
+                os.remove(filepath)
+            except OSError:
+                pass
+        tmp.seek(0)
+
+        return FileResponse(
+            tmp,
+            as_attachment=True,
+            filename=os.path.basename(operation.dump_path),
+        )
 
 
 @admin.register(RecoverBackupOperation)
