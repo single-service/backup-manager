@@ -49,7 +49,7 @@ class FileStorageAdmin(ModelAdmin):
 
     fieldsets = (
         (_("General"), {
-            "fields": ("name", "type", "secret_key"),
+            "fields": ("name", "type", "access_key", "secret_key"),
             "description": _(
                 "For Yandex Disk: OAuth token in 'secret_key'. "
                 "For S3: use 'secret_key' as S3 Secret Key. "
@@ -57,7 +57,7 @@ class FileStorageAdmin(ModelAdmin):
             ),
         }),
         (_("Storage settings"), {
-            "fields": ("host", "bucket_name", "access_key"),
+            "fields": ("host", "bucket_name"),
             "classes": ("fs-section", "fs-s3"),
         }),
     )
@@ -74,6 +74,11 @@ class FileStorageAdmin(ModelAdmin):
             for f in ("host", "bucket_name", "access_key"):
                 if f in form.base_fields:
                     form.base_fields[f].required = False
+            if "access_key" in form.base_fields:
+                form.base_fields["access_key"].help_text = _(
+                    "Shared disk label (the part after vd/ in the disk URL). "
+                    "Leave empty to use the personal Yandex Disk."
+                )
             if "secret_key" in form.base_fields:
                 form.base_fields["secret_key"].required = True
                 form.base_fields["secret_key"].help_text = _("OAuth token for Yandex Disk.")

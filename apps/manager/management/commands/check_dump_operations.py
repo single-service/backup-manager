@@ -19,7 +19,6 @@ class Command(BaseCommand):
         backup_service = BackupService(str(new_operation.id))
         backup_service.make_dump()
 
-
     def handle(self, *args, **options):
         every_day_tasks = DumpTask.objects.filter(task_period=DumpTaskPeriodsChoices.EVERYDAY)
         for task in every_day_tasks:

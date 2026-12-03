@@ -1,9 +1,14 @@
 from datetime import datetime
 from ftplib import FTP, error_perm as FTPError
+import os
 import boto3
+import requests
 import yadisk
 import paramiko
 from botocore.exceptions import NoCredentialsError, PartialCredentialsError
+
+
+YANDEX_DISC_API = "https://cloud-api.yandex.net/v1/disk/virtual-disks/resources"
 
 
 class S3StorageSerivce:
@@ -68,17 +73,38 @@ class S3StorageSerivce:
 
 class YandexDiskStorageSerivce:
     """
-    Использует secret_key как OAuth-токен.
-    Кладём в /dumps/<operation_id>.<ext>
+    secret_key = OAuth-токен (cloud_api:disk.read + cloud_api:disk.write)
+    access_key = метка общего диска (vd_hash). Если пусто: обычный Яндекс Диск.
+    Кладём в /dumps/<db_name>/<дата>_<db_name>.<ext>
     """
 
     def __init__(self, storage_instance):
         self.storage_instance = storage_instance
         if not self.storage_instance.secret_key:
             raise RuntimeError("Yandex Disk OAuth token is empty (use secret_key)")
-        self._y = yadisk.YaDisk(token=self.storage_instance.secret_key)
+        self.token = self.storage_instance.secret_key
+        self.vd_hash = (self.storage_instance.access_key or "").strip()
+        self.shared_disk = bool(self.vd_hash)
+        self.headers = {"Authorization": f"OAuth {self.token}"}
+        if not self.shared_disk:
+            self._y = yadisk.YaDisk(token=self.storage_instance.secret_key)
 
     def upload_dump(self, filepath, db_name):
+        if self.shared_disk:
+            return self._upload_shared_disk(filepath, db_name)
+        return self._upload_personal_dics(filepath, db_name)
+
+    def delete_dump(self, filepath):
+        if self.shared_disk:
+            return self._delete_shared_disk(filepath)
+        return self._delete_personal_dics(filepath)
+
+    def download_dump(self, remote_path):
+        if self.shared_disk:
+            return self._download_shared_disk(remote_path)
+        return self._download_personal_dics(remote_path)
+
+    def _upload_personal_dics(self, filepath, db_name):
         error = None
         remote_path = None
         fileformat = filepath.split(".")[-1]
@@ -98,7 +124,7 @@ class YandexDiskStorageSerivce:
             error = str(e)
         return remote_path, error
 
-    def delete_dump(self, filepath):
+    def _delete_personal_dics(self, filepath):
         try:
             if self._y.exists(filepath):
                 self._y.remove(filepath, permanently=True)
@@ -106,7 +132,7 @@ class YandexDiskStorageSerivce:
         except Exception:
             return False
 
-    def download_dump(self, remote_path):
+    def _download_personal_dics(self, remote_path):
         filename = remote_path.split("/")[-1]
         local_filepath = f"/tmp/{filename}"
         try:
@@ -116,6 +142,84 @@ class YandexDiskStorageSerivce:
         except Exception as e:
             return None, str(e)
         return local_filepath, None
+
+    def _vd(self, path):
+        """'/dumps/x' -> 'vd:<hash>:disk:/dumps/x'"""
+        return f"vd:{self.vd_hash}:disk:/{path.lstrip('/')}"
+
+    def _mkdirs_shared(self, path):
+        cur = ""
+        for part in path.strip("/").split("/"):
+            cur = f"{cur}/{part}"
+            r = requests.put(YANDEX_DISC_API, headers=self.headers,
+                             params={"path": self._vd(cur)}, timeout=30)
+            if r.status_code not in (201, 409):
+                r.raise_for_status()
+
+    def _upload_shared_disk(self, filepath, db_name):
+        error = None
+        remote_path = None
+        try:
+            if not os.path.isfile(filepath):
+                raise FileNotFoundError(filepath)
+            fileformat = filepath.split(".")[-1]
+            dt = datetime.now().strftime("%Y-%m-%d_%H-%M-%S")
+            base = f"/dumps/{db_name}"
+            path = f"{base}/{dt}_{db_name}.{fileformat}"
+
+            self._mkdirs_shared(base)
+
+            r = requests.get(f"{YANDEX_DISC_API}/upload", headers=self.headers,
+                             params={"path": self._vd(path), "overwrite": "false"},
+                             timeout=30)
+            r.raise_for_status()
+            href = r.json()["href"]
+
+            with open(filepath, "rb") as f:
+                u = requests.put(href, data=f, timeout=3600)
+            u.raise_for_status()
+            remote_path = path
+        except FileNotFoundError:
+            error = "File not found"
+        except Exception as e:
+            error = str(e)
+        return remote_path, error
+
+    def _download_shared_disk(self, remote_path):
+        filename = remote_path.split("/")[-1]
+        local_filepath = f"/tmp/{filename}"
+        try:
+            r = requests.get(f"{YANDEX_DISC_API}/download", headers=self.headers,
+                             params={"path": self._vd(remote_path)}, timeout=30)
+            if r.status_code == 404:
+                return None, "File not found in Yandex Disk"
+            r.raise_for_status()
+            href = r.json()["href"]
+
+            with requests.get(href, headers=self.headers, stream=True,
+                              timeout=3600) as d:
+                d.raise_for_status()
+                with open(local_filepath, "wb") as f:
+                    for chunk in d.iter_content(chunk_size=1024 * 1024):
+                        f.write(chunk)
+        except Exception as e:
+            return None, str(e)
+        return local_filepath, None
+
+    def _delete_shared_disk(self, filepath):
+        try:
+            r = requests.delete(YANDEX_DISC_API, headers=self.headers,
+                                params={"path": self._vd(filepath), "permanently": "true"},
+                                timeout=30)
+            if r.status_code == 403:
+                r = requests.delete(YANDEX_DISC_API, headers=self.headers,
+                                    params={"path": self._vd(filepath)}, timeout=30)
+            if r.status_code == 404:
+                return True
+            r.raise_for_status()
+            return True
+        except Exception:
+            return False
 
 
 class FTPStorageService:

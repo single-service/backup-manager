@@ -7,7 +7,6 @@ from django.core.management.base import BaseCommand
 class Command(BaseCommand):
     help = 'Init Admin user'
 
-
     def handle(self, *args, **options):
         admin_username = os.getenv("ADMIN_USERNAME", "admin")
         admin_password = os.getenv("ADMIN_PASSWORD", "admin")
